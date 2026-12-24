@@ -1,68 +1,105 @@
-# auto-drake
+# dsoaccountmanager
 
-DrakenSangOnline multi account wrapper.
+If you play Drakensang Online with more than one account, you know the routine: log out, type the other email, type the other password, repeat. This little Windows app does it for you. Pick an account, press a button, and it opens the official launcher and logs in.
 
-A small Windows app that saves your Drakensang Online accounts, opens the official launcher and logs in with the one you choose. The interface is available in English, Italian and French.
+It speaks English, Italian and French, and has a light and a dark theme.
 
-This is an unofficial tool, not affiliated with the makers of the game.
+> This is an unofficial tool and has nothing to do with the makers of the game.
 
-## Requirements
+## What you need
 
 - Windows
 - Python 3 (tested with 3.12)
 - The official Drakensang Online launcher, already installed
 
-## Installation
+If someone gave you the ready-made `.exe`, you don't need Python. Skip to [First run](#first-run).
+
+## Install
 
 Download or clone this repository, open a terminal in its folder and run:
 
 ```
-python -m pip install customtkinter keyring pygetwindow
+python -m venv .venv
+.venv\Scripts\python -m pip install ttkbootstrap keyring pygetwindow pystray pillow
 ```
 
-## First-time setup
+Then start the app with:
 
-1. Start the app:
+```
+.venv\Scripts\python main.py
+```
 
-   ```
-   python main.py
-   ```
+## First run
 
-2. Choose your language (EN, IT or FR) in the top-right corner.
-3. Click **Browse** and select the launcher executable, `thinclient.exe`.
-4. Click **Add profile** and enter a profile name, your username or email, and your password. Repeat for each account.
+1. Click the gear in the top-right corner to choose your language and theme.
+2. Click **Browse** and find `thinclient.exe`. It's usually in `C:\Program Files (x86)\Drakensang Online`.
+3. Click **Add profile** and fill in a name for the account, your username or email, and your password. Do this for each account.
 
-The app remembers all of this the next time you open it.
+You only have to do this once.
 
 ## Logging in
 
-1. Select a profile from the dropdown.
-2. Click **LAUNCH & LOGIN**.
-3. Don't touch the keyboard or mouse until the login is submitted.
+Choose a profile, click **LAUNCH & LOGIN**, then keep your hands off the mouse and keyboard for a few seconds while the app types for you.
 
-The app opens the launcher, waits for the login page, enters your credentials and then closes itself. To log in with another account, start the app again.
+When it's done, the app hides next to the clock as a blue **D** icon. Can't see it? Click the **^** arrow on the taskbar.
 
-To change a saved username or password, delete the profile and add it again.
+- To log in with another account, click the icon and the window comes back.
+- To close the app, right-click the icon and choose **Exit**.
 
-## Where your data is stored
+The app can't tell whether the game accepted your password, so if you're not logged in, check the launcher window for an error.
 
-| Data | Location |
-| --- | --- |
-| Passwords | Windows Credential Manager, never in a file |
-| Profile names, usernames, launcher path, language | `dso_config.json`, next to `main.py` |
+To change a username or password, delete the profile and add it again.
 
-`dso_config.json` contains your usernames or emails, so don't share it. Git already ignores it.
+## Turning it into an .exe
 
-Deleting a profile in the app also deletes its saved password.
+With an `.exe` you can start the app with a double click, even on a PC without Python.
 
-## Troubleshooting
+Install PyInstaller (only the first time):
 
-| Problem | Solution |
-| --- | --- |
-| "Launcher window not found" | The app only detects launcher windows opened after you click the button. Close any launcher that is already open and try again. |
-| "The launcher lost focus" | Another window came to the front, so the app stopped to avoid typing your password there. Close the launcher and try again without clicking elsewhere. |
-| "The launcher needs administrator rights", or nothing is typed | Open the terminal as administrator and start the app from there. |
-| The credentials are typed before the login page is ready | Increase `PAGE_LOAD_DELAY` (in seconds) near the top of `main.py`. |
-| The credentials go into the wrong field | The app expects the cursor to be in the username field when the launcher opens. If it isn't, log in manually. |
-| "No saved password for this profile" | The password was removed from Windows. Delete the profile and add it again. |
-| `ModuleNotFoundError` at startup | Install the packages with the same Python you use to start the app: `python` and `py` can be different versions. |
+```
+.venv\Scripts\python -m pip install pyinstaller
+```
+
+Then build the app:
+
+```
+.venv\Scripts\python -m PyInstaller --onedir --windowed --name DSOAccountManager --icon icon.ico main.py
+```
+
+It takes about a minute. You'll find the result in `dist\DSOAccountManager`.
+
+**Move that folder somewhere else before using it**, for example to `C:\Users\<you>\Apps`. Your settings are saved inside it, and the next build wipes whatever is in `dist`. Keep the whole folder together, because the `.exe` doesn't work without the `_internal` folder. For quick access, right-click the `.exe` and create a shortcut on the desktop.
+
+A few things to know:
+
+- **Your profiles don't move by themselves.** If you've already set them up with `main.py`, copy `dso_config.json` next to the `.exe`. On the same PC and Windows user, your passwords will still be there.
+- **Want a single file instead of a folder?** Replace `--onedir` with `--onefile`. You get just `dist\DSOAccountManager.exe`, but it takes 3 or 4 seconds to open instead of about one.
+- **Windows or your antivirus may complain**, because the file isn't digitally signed. If you built it yourself, choose **More info** and then **Run anyway**.
+- **Sharing it?** Don't include your `dso_config.json`: it contains your usernames.
+- **Changed the code?** Close the app, run the build command again and replace the old files, keeping your `dso_config.json`.
+
+## Where your data goes
+
+Passwords are kept in the Windows Credential Manager, never in a file. Deleting a profile deletes its password too.
+
+Everything else (profile names, usernames, launcher path, language and theme) is in `dso_config.json`, next to `main.py` or the `.exe`. Git ignores that file, so you won't upload it by accident.
+
+## If something goes wrong
+
+**"Launcher window not found"**
+The launcher was probably already open. Close it and try again.
+
+**"The launcher lost focus"**
+Another window came to the front, so the app stopped rather than type your password in the wrong place. Close the launcher and try again without clicking anywhere.
+
+**"Login form not found"**
+The app didn't see the username and password fields, so it typed nothing. Close the launcher and try again. On a slow connection, raise `FORM_TIMEOUT` near the top of `main.py`. If it happens every time, the launcher's layout has probably changed.
+
+**"The launcher needs administrator rights", or nothing gets typed**
+Run the app as administrator. For the `.exe`, right-click it and choose **Run as administrator**. For `main.py`, start it from a terminal opened as administrator.
+
+**"No saved password for this profile"**
+The password is no longer in Windows. Delete the profile and add it again.
+
+**`ModuleNotFoundError` at startup**
+Start the app with `.venv\Scripts\python main.py`, not just `python main.py`.

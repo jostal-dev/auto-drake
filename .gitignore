@@ -1,3 +1,6 @@
 dso_config.json*
 __pycache__/
 .venv/
+build/
+dist/
+*.spec

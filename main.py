@@ -1,9 +1,9 @@
 """DSO Account Manager - multi-account auto-login wrapper for Drakensang Online.
 
-Install:  pip install customtkinter keyring pygetwindow
+Install:  pip install ttkbootstrap keyring pygetwindow pystray pillow
 Run:      python main.py
 
-Profile labels, usernames, launcher path and language live in dso_config.json.
+Profile labels, usernames, launcher path, language and theme live in dso_config.json.
 Passwords are stored only in the Windows Credential Manager (via keyring).
 """
 
@@ -13,31 +13,40 @@ import os
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from ctypes import wintypes
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from tkinter import filedialog
 
-import customtkinter as ctk
-import keyring
 import pygetwindow as gw
-from keyring.backends.Windows import WinVaultKeyring
-from keyring.errors import PasswordDeleteError
-
-# Pin the Windows backend so keyring can never fall back to a less secure one.
-keyring.set_keyring(WinVaultKeyring())
+import ttkbootstrap as ttk
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 # --------------------------------------------------------------------------
 # Settings
 # --------------------------------------------------------------------------
 # Must not contain "Drakensang", or the app could detect its own window.
 APP_TITLE = "DSO Account Manager"
+INSTANCE_NAME = "DSOAccountManager.Show"  # lets a second start reopen the first one
 WINDOW_KEYWORD = "Drakensang"
 WINDOW_TIMEOUT = 30.0   # seconds to wait for the launcher window
 PAGE_LOAD_DELAY = 3.5   # seconds for the login form to load; raise on slow PCs
+FORM_TIMEOUT = 20.0     # extra seconds to wait for the login form to appear
 KEY_DELAY = 0.015       # pause between typed characters
 STEP_DELAY = 0.15       # pause between steps (clear, TAB, ENTER...)
+
+# The launcher keeps its login session here and, while it exists, skips the form.
+SESSION_FILE = Path(tempfile.gettempdir()) / "DSOClient" / "cookies.ini"
+
+# Login form layout, as fractions of the launcher's client area.
+FIELD_CENTER_X = 0.848
+FIELD_EDGE_X = 0.949    # inside the fields, but to the right of any text
+USERNAME_Y = 0.234
+PASSWORD_Y = 0.292
 
 # Next to the script, or next to the .exe when bundled with PyInstaller.
 BASE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -46,10 +55,22 @@ CONFIG_PATH = BASE_DIR / "dso_config.json"
 # --------------------------------------------------------------------------
 # Translations
 # --------------------------------------------------------------------------
-LANGUAGES = ("EN", "IT", "FR")
+LANGUAGES = {"EN": "English", "IT": "Italiano", "FR": "Français"}
 
 TEXTS = {
     "EN": {
+        "profile_note": "Choose the account to log in with",
+        "language_note": "The language of the app",
+        "theme": "Theme",
+        "theme_note": "Light or dark appearance",
+        "light": "Light",
+        "settings": "Settings",
+        "language": "Language",
+        "tray_show": "Open",
+        "tray_exit": "Exit",
+        "submitted": 'Credentials sent for "{name}".',
+        "tray_note": 'Credentials sent for "{name}". The app is still running here.',
+        "dark": "Dark",
         "launcher": "Launcher executable",
         "launcher_hint": "Path to thinclient.exe",
         "browse": "Browse",
@@ -86,10 +107,23 @@ TEXTS = {
         "typing": "Entering credentials...",
         "err_timeout": "Launcher window not found. If it was already open, close it and retry.",
         "err_focus": "The launcher lost focus: login stopped for safety.",
+        "err_form": "Login form not found: nothing was typed. Close the launcher and retry.",
         "err_admin": "The launcher needs administrator rights. Run this app as administrator.",
         "err_generic": "Error: {detail}",
     },
     "IT": {
+        "profile_note": "Scegli l'account con cui accedere",
+        "language_note": "La lingua dell'app",
+        "theme": "Tema",
+        "theme_note": "Aspetto chiaro o scuro",
+        "light": "Chiaro",
+        "settings": "Impostazioni",
+        "language": "Lingua",
+        "tray_show": "Apri",
+        "tray_exit": "Esci",
+        "submitted": 'Credenziali inviate per "{name}".',
+        "tray_note": 'Credenziali inviate per "{name}". L\'app è ancora attiva qui.',
+        "dark": "Scuro",
         "launcher": "Eseguibile del launcher",
         "launcher_hint": "Percorso di thinclient.exe",
         "browse": "Sfoglia",
@@ -126,10 +160,23 @@ TEXTS = {
         "typing": "Inserimento delle credenziali...",
         "err_timeout": "Finestra del launcher non trovata. Se era già aperto, chiudilo e riprova.",
         "err_focus": "Il launcher ha perso il focus: login interrotto per sicurezza.",
+        "err_form": "Modulo di login non trovato: non è stato digitato nulla. Chiudi il launcher e riprova.",
         "err_admin": "Il launcher richiede i diritti di amministratore. Esegui questa app come amministratore.",
         "err_generic": "Errore: {detail}",
     },
     "FR": {
+        "profile_note": "Choisissez le compte à connecter",
+        "language_note": "La langue de l'application",
+        "theme": "Thème",
+        "theme_note": "Apparence claire ou sombre",
+        "light": "Clair",
+        "settings": "Paramètres",
+        "language": "Langue",
+        "tray_show": "Ouvrir",
+        "tray_exit": "Quitter",
+        "submitted": 'Identifiants envoyés pour "{name}".',
+        "tray_note": 'Identifiants envoyés pour "{name}". L\'application reste active ici.',
+        "dark": "Sombre",
         "launcher": "Exécutable du launcher",
         "launcher_hint": "Chemin de thinclient.exe",
         "browse": "Parcourir",
@@ -166,6 +213,7 @@ TEXTS = {
         "typing": "Saisie des identifiants...",
         "err_timeout": "Fenêtre du launcher introuvable. S'il était déjà ouvert, fermez-le et réessayez.",
         "err_focus": "Le launcher a perdu le focus : connexion interrompue par sécurité.",
+        "err_form": "Formulaire de connexion introuvable : rien n'a été saisi. Fermez le launcher et réessayez.",
         "err_admin": "Le launcher requiert les droits d'administrateur. Lancez cette application en tant qu'administrateur.",
         "err_generic": "Erreur : {detail}",
     },
@@ -173,11 +221,38 @@ TEXTS = {
 
 
 # --------------------------------------------------------------------------
+# Entries of the settings menu
+#
+# To add a setting, add one Setting below and its texts to TEXTS. The menu
+# shows it, and the config file loads, validates and saves it, automatically.
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Setting:
+    key: str        # name in dso_config.json
+    title: str      # key in TEXTS
+    note: str       # description, key in TEXTS
+    icon: str       # name in GLYPHS
+    options: dict   # saved value -> label (a key in TEXTS, or plain text)
+    option_icons: dict  # saved value -> name in GLYPHS, or language code for a flag
+    default: str
+    on_change: str  # App method that applies the new value
+
+
+SETTINGS = (
+    Setting("language", "language", "language_note", "language", LANGUAGES,
+            {code: code for code in LANGUAGES}, "EN", "_refresh_texts"),
+    Setting("theme", "theme", "theme_note", "theme", {"light": "light", "dark": "dark"},
+            {"light": "light", "dark": "dark"}, "dark", "_change_theme"),
+)
+
+
+# --------------------------------------------------------------------------
 # Config and password storage
 # --------------------------------------------------------------------------
 def load_config() -> dict:
     """Read dso_config.json, ignoring anything missing or malformed."""
-    config = {"language": "EN", "launcher_path": "", "profiles": []}
+    config = {setting.key: setting.default for setting in SETTINGS}
+    config |= {"launcher_path": "", "profiles": []}
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -192,8 +267,10 @@ def load_config() -> dict:
             pass
         return config
 
-    if data.get("language") in LANGUAGES:
-        config["language"] = data["language"]
+    for setting in SETTINGS:
+        value = data.get(setting.key)
+        if isinstance(value, str) and value in setting.options:
+            config[setting.key] = value
     if isinstance(data.get("launcher_path"), str):
         config["launcher_path"] = data["launcher_path"]
     profiles = data.get("profiles")
@@ -211,13 +288,23 @@ def save_config(config: dict) -> None:
     os.replace(temp, CONFIG_PATH)
 
 
+@lru_cache
+def vault():
+    """Windows Credential Manager. Loaded on first use, to start faster.
+
+    Using this backend directly means keyring can never pick a less secure one.
+    """
+    from keyring.backends.Windows import WinVaultKeyring
+    return WinVaultKeyring()
+
+
 def credential_name(label: str) -> str:
     """One separate Credential Manager entry per profile."""
     return f"DSOAccountManager:{label}"
 
 
 # --------------------------------------------------------------------------
-# Keyboard input (Win32 SendInput)
+# Keyboard and mouse input (Win32 SendInput)
 #
 # Characters are sent as Unicode, so "@", accents and symbols work on every
 # keyboard layout (pyautogui mistypes "@" on Italian/French ones), and the
@@ -227,6 +314,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 VK_BACK, VK_TAB, VK_RETURN, VK_CONTROL, VK_MENU, VK_A = 0x08, 0x09, 0x0D, 0x11, 0x12, 0x41
 INPUT_KEYBOARD, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 1, 0x0002, 0x0004
+INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0, 0x0002, 0x0004
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -234,7 +322,7 @@ class KEYBDINPUT(ctypes.Structure):
                 ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
 
 
-class MOUSEINPUT(ctypes.Structure):  # unused, but gives the union its correct size
+class MOUSEINPUT(ctypes.Structure):
     _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
                 ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
                 ("dwExtraInfo", ctypes.c_size_t)]
@@ -253,8 +341,19 @@ user32.SendInput.restype = wintypes.UINT
 user32.MapVirtualKeyW.argtypes = (wintypes.UINT, wintypes.UINT)
 user32.MapVirtualKeyW.restype = wintypes.UINT
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetParent.argtypes = (wintypes.HWND,)
+user32.GetParent.restype = wintypes.HWND
 user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
 user32.IsWindow.argtypes = (wintypes.HWND,)
+user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
+user32.GetDC.argtypes = (wintypes.HWND,)
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
+gdi32 = ctypes.WinDLL("gdi32")
+gdi32.GetPixel.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
+gdi32.GetPixel.restype = wintypes.DWORD
 
 
 def send_keys(events: list) -> None:
@@ -272,6 +371,34 @@ def press(*keys: int) -> None:
     scans = [(vk, user32.MapVirtualKeyW(vk, 0)) for vk in keys]
     send_keys([(vk, scan, 0) for vk, scan in scans]
               + [(vk, scan, KEYEVENTF_KEYUP) for vk, scan in reversed(scans)])
+
+
+def client_point(hwnd: int, x: float, y: float) -> tuple:
+    """Convert fractions of a window's client area to screen coordinates."""
+    rect = wintypes.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rect))
+    point = wintypes.POINT(int(rect.right * x), int(rect.bottom * y))
+    user32.ClientToScreen(hwnd, ctypes.byref(point))
+    return point.x, point.y
+
+
+def is_light(x: int, y: int) -> bool:
+    """True if the screen pixel is nearly white, like the login fields."""
+    dc = user32.GetDC(None)
+    color = gdi32.GetPixel(dc, x, y)
+    user32.ReleaseDC(None, dc)
+    return color != 0xFFFFFFFF and min(color & 0xFF, color >> 8 & 0xFF, color >> 16 & 0xFF) > 215
+
+
+def click(x: int, y: int) -> None:
+    user32.SetCursorPos(x, y)
+    time.sleep(0.05)
+    events = (INPUT * 2)()
+    for item, flag in zip(events, (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)):
+        item.type = INPUT_MOUSE
+        item.u.mi = MOUSEINPUT(0, 0, 0, flag, 0, 0)
+    if user32.SendInput(2, events, ctypes.sizeof(INPUT)) != 2:
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 # --------------------------------------------------------------------------
@@ -341,9 +468,31 @@ def bring_to_front(window) -> None:
     raise LoginError("err_focus")
 
 
+def clear_session() -> None:
+    """Forget the last account, so the launcher opens on the login form."""
+    try:
+        os.replace(SESSION_FILE, SESSION_FILE.with_suffix(".ini.bak"))
+    except FileNotFoundError:
+        pass
+
+
+def wait_for_form(hwnd: int) -> None:
+    """Wait until both login fields are visible, so nothing is typed elsewhere."""
+    deadline = time.monotonic() + FORM_TIMEOUT
+    while time.monotonic() < deadline:
+        require_focus(hwnd)
+        if all(is_light(*client_point(hwnd, FIELD_EDGE_X, y)) for y in (USERNAME_Y, PASSWORD_Y)):
+            return
+        time.sleep(0.25)
+    raise LoginError("err_form")
+
+
 def run_login(exe: str, username: str, password: str, set_status) -> None:
+    # Use real pixels in this thread, whatever the scaling of each monitor.
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
     set_status("starting")
     known_windows = {window._hWnd for window in gw.getAllWindows()}
+    clear_session()
     try:
         subprocess.Popen([exe], cwd=os.path.dirname(exe))
     except OSError as error:
@@ -353,9 +502,14 @@ def run_login(exe: str, username: str, password: str, set_status) -> None:
 
     window = wait_for_launcher(known_windows, set_status)
     hwnd = window._hWnd
-    set_status("typing")
     bring_to_front(window)
+    wait_for_form(hwnd)
+    set_status("typing")
 
+    # The launcher does not focus the username field by itself.
+    require_focus(hwnd)
+    click(*client_point(hwnd, FIELD_CENTER_X, USERNAME_Y))
+    time.sleep(STEP_DELAY)
     press_in(hwnd, VK_CONTROL, VK_A)
     press_in(hwnd, VK_BACK)
     type_in(hwnd, username)
@@ -369,31 +523,322 @@ def run_login(exe: str, username: str, password: str, set_status) -> None:
 
 
 # --------------------------------------------------------------------------
-# GUI
+# Look: Windows 11 Fluent colors, icons and styles on top of ttkbootstrap
 # --------------------------------------------------------------------------
-GRAY = {"fg_color": "#3a3d42", "hover_color": "#4a4e54"}
-RED = {"fg_color": "#8b2e2e", "hover_color": "#a83a3a"}
-MUTED, ERROR_COLOR = "#9aa0a6", "#ff6b6b"
+ACCENT, ACCENT_HOVER = "#1f6aa5", "#2a7ab9"
+RED, RED_HOVER = "#8b2e2e", "#a83a3a"
+PALETTES = {
+    "light": {
+        "window": "#f3f3f3", "page": "#f9f9f9", "card": "#ffffff", "card_border": "#e5e5e5",
+        "control": "#fbfbfb", "hover": "#f0f0f0", "stroke": "#d0d0d0", "nav": "#e6e6e6",
+        "chosen": "#e3eff8", "text": "#1b1b1b", "muted": "#5f6368", "disabled": "#9d9d9d",
+        "error": "#c42b1c", "accent_off": "#7fa6c4", "red_off": "#b98a8a", "text_off": "#f0f0f0"},
+    "dark": {
+        "window": "#202020", "page": "#272727", "card": "#2f2f2f", "card_border": "#3b3b3b",
+        "control": "#3a3d42", "hover": "#4a4e54", "stroke": "#4f5359", "nav": "#333333",
+        "chosen": "#24394a", "text": "#ffffff", "muted": "#a5abb1", "disabled": "#7d8186",
+        "error": "#ff6b6b", "accent_off": "#27455c", "red_off": "#4d3030", "text_off": "#9aa0a6"},
+}
+for _mode, _colors in PALETTES.items():
+    ttk.Theme(name="dso", primary=ACCENT, success="#198754", info=ACCENT, warning="#ffc107",
+              danger=RED, **{_mode: {"background": _colors["window"],
+                                     "foreground": _colors["text"]}}).register()
+
+# Characters of the icon font that ships with Windows 11 (and 10, as MDL2).
+GLYPHS = {
+    "settings": "\ue713", "launcher": "\ue7fc", "profile": "\ue77b",
+    "folder": "\ue838", "add": "\ue710", "delete": "\ue74d", "play": "\ue768",
+    "language": "\uf2b7", "theme": "\ue790", "light": "\ue706", "dark": "\ue708",
+    "info": "\ue946", "error": "\uea39",
+}
 
 
-class Dialog(ctk.CTkToplevel):
+def load_icon_font(size: int) -> ImageFont.FreeTypeFont:
+    try:
+        return ImageFont.truetype("SegoeIcons.ttf", size)
+    except OSError:
+        return ImageFont.truetype("segmdl2.ttf", size)
+
+
+def draw_flag(code: str, width: int, height: int) -> Image.Image:
+    """Draw a small flag with rounded corners (4x larger, then smoothed)."""
+    w, h = width * 4, height * 4
+    flag = Image.new("RGB", (w, h), "white")
+    draw = ImageDraw.Draw(flag)
+    if code == "EN":
+        blue, red = "#012169", "#c8102e"
+        draw.rectangle((0, 0, w, h), fill=blue)
+        for color, size in (("white", h // 5), (red, h // 14)):
+            draw.line((0, 0, w, h), fill=color, width=size)
+            draw.line((0, h, w, 0), fill=color, width=size)
+        for color, half in (("white", h // 6), (red, h // 10)):
+            draw.rectangle((w // 2 - half, 0, w // 2 + half, h), fill=color)
+            draw.rectangle((0, h // 2 - half, w, h // 2 + half), fill=color)
+    else:
+        left, right = {"IT": ("#008c45", "#cd212a"), "FR": ("#0055a4", "#ef4135")}[code]
+        draw.rectangle((0, 0, w // 3, h), fill=left)
+        draw.rectangle((w - w // 3, 0, w, h), fill=right)
+    mask = Image.new("L", (w, h))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=h // 6, fill=255)
+    flag.putalpha(mask)
+    return flag.resize((width, height), Image.Resampling.LANCZOS)
+
+
+def app_icon() -> Image.Image:
+    """The blue "D" used for the window, the header and the tray."""
+    image = Image.new("RGBA", (64, 64))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((2, 2, 61, 61), radius=14, fill=ACCENT)
+    draw.text((32, 32), "D", fill="white", anchor="mm",
+              font=ImageFont.truetype("segoeuib.ttf", 46))
+    return image
+
+
+class Look:
+    """Builds every style and icon for the current theme.
+
+    Shapes are rounded images that ttk repeats to fill a widget. They must stay
+    opaque and fairly large: Windows draws small transparent ones very slowly.
+    """
+
+    def __init__(self, root: ttk.App):
+        self.root = root
+        self.style = ttk.Style.get_instance()
+        self.assets = ttk.Assets(self.style)
+        self.scale = root.winfo_fpixels("1i") / 96
+        self.flags = {code: ImageTk.PhotoImage(draw_flag(code, self.px(21), self.px(14)))
+                      for code in LANGUAGES}
+        self.logo = ImageTk.PhotoImage(
+            app_icon().resize((self.px(24),) * 2, Image.Resampling.LANCZOS))
+        self.shapes = {}      # cache of the images made by _box
+        self.icon_users = []  # (widget, icon name, color, size), to follow the theme
+        self.colors = {}
+
+    def px(self, size: float) -> int:
+        """Convert a size at 100% to the display scaling in use."""
+        return round(size * self.scale)
+
+    def font(self, size: int = 14, strong: bool = False) -> tuple:
+        return "Segoe UI Semibold" if strong else "Segoe UI", -self.px(size)
+
+    # ---- icons -----------------------------------------------------------
+    def glyph(self, name: str, color: str, size: int) -> str:
+        return self.assets.image(
+            size, lambda draw, w, h: draw.text((w / 2, h / 2), GLYPHS[name], fill=color,
+                                               font=load_icon_font(h), anchor="mm"),
+            "glyph", name, color)
+
+    def set_icon(self, widget, name: str, color: str = "text", size: int = 16) -> None:
+        """Give a widget an icon; `color` is a palette name or a #hex value."""
+        self.icon_users = [user for user in self.icon_users if user[0] is not widget]
+        self.icon_users.append((widget, name, color, size))
+        self._paint_icon(widget, name, color, size)
+
+    def _paint_icon(self, widget, name: str, color: str, size: int) -> None:
+        if name in self.flags:
+            widget.configure(image=self.flags[name])
+            return
+        normal = self.glyph(name, self.colors.get(color, color), size)
+        faded = self.glyph(name, self.colors["disabled"] if color in self.colors
+                           else self.colors["text_off"], size)
+        widget.configure(image=(normal, "disabled", faded))
+
+    # ---- styles ----------------------------------------------------------
+    def apply(self, mode: str) -> None:
+        self.style.theme_use(f"dso-{mode}")
+        self.colors = PALETTES[mode]
+        self._build_styles()
+        self.icon_users = [user for user in self.icon_users if user[0].winfo_exists()]
+        for user in self.icon_users:
+            self._paint_icon(*user)
+        self.paint_title_bar(self.root)
+
+    def _box(self, surface: str, fill: str, border: str = None, radius: int = 4) -> ImageTk.PhotoImage:
+        """Rounded box on a solid surface color."""
+        key = (surface, fill, border, radius)
+        if key not in self.shapes:
+            # Draw a small box 4x larger and smooth it...
+            size, edge = self.px(36), self.px(radius + 2)
+            big = size * 4
+            small = Image.new("RGB", (big, big), surface)
+            draw = ImageDraw.Draw(small)
+            draw.rounded_rectangle((0, 0, big - 1, big - 1), radius=self.px(radius) * 4,
+                                   fill=fill, outline=border or fill, width=self.px(1) * 4)
+            small = small.resize((size, size), Image.Resampling.LANCZOS)
+            # ...then widen its middle, so that few copies fill a whole widget.
+            width, height = self.px(400), size if radius == 4 else self.px(140)
+            image = small.crop((edge, 0, edge + 1, size)).resize((width, size))
+            image.paste(small.crop((0, 0, edge, size)), (0, 0))
+            image.paste(small.crop((size - edge, 0, size, size)), (width - edge, 0))
+            if height != size:
+                tall = image.crop((0, edge, width, edge + 1)).resize((width, height))
+                tall.paste(image.crop((0, 0, width, edge)), (0, 0))
+                tall.paste(image.crop((0, size - edge, width, size)), (0, height - edge))
+                image = tall
+            self.shapes[key] = ImageTk.PhotoImage(image)
+        return self.shapes[key]
+
+    def _shape(self, element: str, surface: str, fill: str, border: str = None,
+               radius: int = 4, **states) -> None:
+        """Create a stretchable rounded box; states map to (fill, border)."""
+        edge = self.px(radius + 2)
+        ttk.image_element(
+            self.style, element, default=self._box(surface, fill, border, radius),
+            states={state: self._box(surface, *colors, radius) for state, colors in states.items()},
+            border=edge, padding=0, width=2 * edge, height=2 * edge, sticky="nsew")
+
+    def _button(self, name: str, surface: str, fill: str, hover: str, off: str, border: str,
+                text: str, text_off: str) -> None:
+        c = self.colors
+        self._shape(f"{name}.box", surface, fill, border,
+                    disabled=(off, border and c["card_border"]), pressed=(fill, border),
+                    active=(hover, border), focus=(fill, c["text"]))
+        style = f"{name}.TButton"
+        ttk.layout(self.style, style, ttk.El(f"{name}.box", sticky="nsew", children=[
+            ttk.El("Button.padding", sticky="nsew", children=[
+                ttk.El("Button.label", sticky="nsew")])]))
+        self.style.configure(style, background=surface, foreground=text, font=self.font(),
+                             anchor="center", padding=(self.px(16), self.px(6)), relief="flat")
+        self.style.map(style, foreground=[("disabled", text_off)],
+                       background=[("active", surface)])
+
+    def _build_styles(self) -> None:
+        c, style = self.colors, self.style
+
+        # Plain surfaces and the labels on them
+        for name in ("window", "page", "card"):
+            for widget in ("TFrame", "TLabel"):
+                style.configure(f"{name}.{widget}", background=c[name])
+                ttk.register_style(style, f"{name}.{widget}")
+            style.configure(f"{name}.TLabel", foreground=c["text"], font=self.font())
+        for name, base, color, size, strong in (
+                ("Title", "page", "text", 22, True), ("Menu", "card", "text", 16, True),
+                ("Muted", "card", "muted", 12, False), ("Error", "card", "error", 12, False)):
+            style.configure(f"{name}.TLabel", background=c[base], foreground=c[color],
+                            font=self.font(size, strong))
+            ttk.register_style(style, f"{name}.TLabel")
+
+        # Cards
+        self._shape("Box.box", c["page"], c["card"], c["card_border"], radius=8)
+        self._shape("Menu.box", c["page"], c["card"], c["stroke"], radius=8)
+        for name in ("Box", "Menu"):
+            ttk.layout(style, f"{name}.TFrame", ttk.El(f"{name}.box", sticky="nsew"))
+            style.configure(f"{name}.TFrame", background=c["page"])
+
+        # Buttons, for each surface they appear on
+        accent = (ACCENT, ACCENT_HOVER, c["accent_off"], None, "#ffffff", c["text_off"])
+        danger = (RED, RED_HOVER, c["red_off"], None, "#ffffff", c["text_off"])
+        plain = (c["control"], c["hover"], c["card"], c["stroke"], c["text"], c["disabled"])
+        gear = (c["page"], c["nav"], c["page"], None, c["text"], c["disabled"])
+        for name, surface, colors in (
+                ("Gear", "page", gear), ("Plain", "card", plain), ("Danger", "card", danger), ("Launch", "page", accent),
+                ("Footer.Plain", "window", plain), ("Footer.Accent", "window", accent),
+                ("Footer.Danger", "window", danger)):
+            self._button(name, c[surface], *colors)
+        style.configure("Launch.TButton", font=self.font(15, strong=True), padding=self.px(10))
+        style.configure("Gear.TButton", padding=self.px(8))
+
+        # Setting choices
+        self._shape("Choice.box", c["card"], c["control"], c["stroke"], selected=(c["chosen"], ACCENT),
+                    active=(c["hover"], c["stroke"]), focus=(c["control"], c["text"]))
+        ttk.layout(style, "Choice.TRadiobutton", ttk.El("Choice.box", sticky="nsew", children=[
+            ttk.El("Radiobutton.padding", sticky="nsew", children=[
+                ttk.El("Radiobutton.label", sticky="nsew")])]))
+        style.configure("Choice.TRadiobutton", background=c["card"], foreground=c["text"],
+                        font=self.font(), padding=(self.px(12), self.px(6)), anchor="center")
+        style.map("Choice.TRadiobutton", background=[("active", c["card"])])
+
+        # Text field and dropdown
+        self._shape("Field.box", c["card"], c["control"], c["stroke"],
+                    disabled=(c["card"], c["card_border"]), focus=(c["control"], ACCENT))
+        ttk.layout(style, "Field.TEntry", ttk.El("Field.box", sticky="nsew", children=[
+            ttk.El("Entry.padding", sticky="nsew", children=[
+                ttk.El("Entry.textarea", sticky="nsew")])]))
+        arrow = self.assets.image(10, lambda draw, w, h: draw.line(
+            ((w * .1, h * .3), (w * .5, h * .7), (w * .9, h * .3)), fill=c["muted"],
+            width=max(1, w // 9), joint="curve"), "arrow", c["muted"])
+        ttk.image_element(style, "Field.arrow", default=arrow)
+        ttk.layout(style, "Field.TCombobox", ttk.El("Field.box", sticky="nsew", children=[
+            ttk.El("Combobox.padding", sticky="nsew", children=[
+                ttk.El("Field.arrow", side="right", sticky=""),
+                ttk.El("Combobox.textarea", sticky="nsew")])]))
+        for name in ("Field.TEntry", "Field.TCombobox"):
+            style.configure(name, background=c["card"], fieldbackground=c["control"],
+                            foreground=c["text"], insertcolor=c["text"],
+                            padding=(self.px(12), self.px(6)))
+            style.map(name, foreground=[("disabled", c["disabled"])],
+                      fieldbackground=[("disabled", c["card"])],
+                      background=[("active", c["card"])],
+                      selectbackground=[("readonly", c["control"]), ("!readonly", ACCENT)],
+                      selectforeground=[("readonly", c["text"]), ("!readonly", "#ffffff")])
+
+    def paint_title_bar(self, window) -> None:
+        """Match the title bar to the theme (its exact color needs Windows 11)."""
+        color = self.colors["page" if window is self.root else "window"]
+        dark = wintypes.DWORD(self.colors is PALETTES["dark"])
+        caption = wintypes.DWORD(int(color[5:7] + color[3:5] + color[1:3], 16))  # BGR
+        window.update_idletasks()
+        hwnd = wintypes.HWND(user32.GetParent(window.winfo_id()))
+        for attribute, value in ((20, dark), (35, caption)):  # DARK_MODE, CAPTION_COLOR
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value), 4)
+
+
+# --------------------------------------------------------------------------
+# GUI building blocks
+# --------------------------------------------------------------------------
+class Card(ttk.Frame):
+    """Section with an icon, a title and a description."""
+
+    def __init__(self, parent, look: Look, icon: str, boxed: bool = True):
+        super().__init__(parent, style="Box.TFrame" if boxed else "card.TFrame",
+                         padding=look.px(14) if boxed else 0)
+        header = ttk.Frame(self, style="card.TFrame")
+        header.pack(fill="x", pady=(0, look.px(10)))
+        icon_label = ttk.Label(header, style="card.TLabel")
+        look.set_icon(icon_label, icon, size=20)
+        icon_label.pack(side="left", padx=(look.px(2), look.px(12)))
+        self.title = ttk.Label(header, style="card.TLabel")
+        self.title.pack(anchor="w")
+        self.note = ttk.Label(header, style="Muted.TLabel")
+        self.note.pack(anchor="w")
+        self.body = ttk.Frame(self, style="card.TFrame")
+        self.body.pack(fill="x")
+
+
+class Dialog(ttk.Toplevel):
     """Base class: fixed-size modal window centered on the main one."""
 
-    def __init__(self, app: "App", title: str, width: int, height: int):
-        super().__init__(app)
-        self.app = app
-        self.title(title)
-        # CustomTkinter scales the size but not the offset, hence the factor.
-        scale = self._get_window_scaling()
-        x = app.winfo_rootx() + int((app.winfo_width() - width * scale) / 2)
-        y = app.winfo_rooty() + int((app.winfo_height() - height * scale) / 2)
-        self.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
-        self.resizable(False, False)
-        self.transient(app)
-        self.bind("<Escape>", lambda _event: self.destroy())
-        self.after(100, self._make_modal)  # a window must be visible to be grabbed
+    WIDTH = 360
 
-    def _make_modal(self) -> None:
+    def __init__(self, app: "App", title: str):
+        super().__init__(title=title, resizable=(False, False), transient=app)
+        self.withdraw()  # stay hidden until it is complete
+        self.app = app
+        self.look = app.look
+        self.body = ttk.Frame(self, style="card.TFrame", padding=self.look.px(20))
+        self.body.pack(fill="both", expand=True)
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def finish(self, confirm_text: str, command, kind: str) -> None:
+        """Add the buttons, then show the dialog."""
+        px = self.look.px
+        footer = ttk.Frame(self, style="window.TFrame", padding=(px(20), px(16)))
+        footer.pack(fill="x")
+        footer.columnconfigure((0, 1), weight=1, uniform="buttons")
+        ttk.Button(footer, text=self.app.tr("cancel"), command=self.destroy,
+                   style="Footer.Plain.TButton").grid(row=0, column=0, sticky="ew",
+                                                      padx=(0, px(4)))
+        ttk.Button(footer, text=confirm_text, command=command,
+                   style=f"Footer.{kind}.TButton").grid(row=0, column=1, sticky="ew",
+                                                        padx=(px(4), 0))
+        self.update_idletasks()
+        width, height = px(self.WIDTH), self.winfo_reqheight()
+        x = self.app.winfo_rootx() + (self.app.winfo_width() - width) // 2
+        y = self.app.winfo_rooty() + (self.app.winfo_height() - height) // 2
+        self.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
+        self.look.paint_title_bar(self)
+        self.deiconify()
+        self.wait_visibility()  # a window must be visible to be grabbed
         self.grab_set()
         self.lift()
         self.initial_focus().focus_set()
@@ -401,29 +846,24 @@ class Dialog(ctk.CTkToplevel):
     def initial_focus(self):
         return self
 
-    def add_buttons(self, confirm_text: str, command, **style) -> None:
-        row = ctk.CTkFrame(self, fg_color="transparent")
-        row.pack(side="bottom", fill="x", padx=20, pady=(6, 16))
-        row.grid_columnconfigure((0, 1), weight=1, uniform="buttons")
-        ctk.CTkButton(row, text=self.app.tr("cancel"), command=self.destroy, **GRAY).grid(
-            row=0, column=0, sticky="ew", padx=(0, 5))
-        ctk.CTkButton(row, text=confirm_text, command=command, **style).grid(
-            row=0, column=1, sticky="ew", padx=(5, 0))
-
 
 class AddProfileDialog(Dialog):
     def __init__(self, app: "App"):
-        super().__init__(app, app.tr("add_title"), 340, 310)
+        super().__init__(app, app.tr("add_title"))
+        px = self.look.px
         self.entries = {}
         for key in ("label", "username", "password"):
-            ctk.CTkLabel(self, text=app.tr(key), anchor="w").pack(fill="x", padx=20, pady=(8, 0))
-            entry = ctk.CTkEntry(self, show="•" if key == "password" else "")
-            entry.pack(fill="x", padx=20)
+            ttk.Label(self.body, text=app.tr(key), style="card.TLabel").pack(anchor="w")
+            entry = ttk.Entry(self.body, style="Field.TEntry", font=self.look.font(),
+                              show="•" if key == "password" else "")
+            entry.pack(fill="x", pady=(px(4), px(12)))
             self.entries[key] = entry
-        self.error = ctk.CTkLabel(self, text="", text_color=ERROR_COLOR, wraplength=300)
-        self.error.pack(fill="x", padx=20, pady=(4, 0))
-        self.add_buttons(app.tr("save"), self.submit)
+        # Two lines are reserved, so a long message does not resize the dialog.
+        self.error = ttk.Label(self.body, style="Error.TLabel", wraplength=px(self.WIDTH - 40),
+                               text="\n")
+        self.error.pack(fill="x")
         self.bind("<Return>", lambda _event: self.submit())
+        self.finish(app.tr("save"), self.submit, "Accent")
 
     def initial_focus(self):
         return self.entries["label"]
@@ -440,32 +880,163 @@ class AddProfileDialog(Dialog):
 
 class ConfirmDeleteDialog(Dialog):
     def __init__(self, app: "App", name: str):
-        super().__init__(app, app.tr("delete_title"), 340, 150)
+        super().__init__(app, app.tr("delete_title"))
         self.name = name
-        ctk.CTkLabel(self, text=app.tr("delete_confirm", name=name), wraplength=300).pack(
-            expand=True, fill="both", padx=20, pady=(12, 0))
-        self.add_buttons(app.tr("delete"), self.confirm, **RED)
+        ttk.Label(self.body, text=app.tr("delete_confirm", name=name), style="card.TLabel",
+                  wraplength=self.look.px(self.WIDTH - 40)).pack(fill="x")
+        self.finish(app.tr("delete"), self.confirm, "Danger")
 
     def confirm(self) -> None:
         self.destroy()
         self.app.delete_profile(self.name)
 
 
-class App(ctk.CTk):
-    def __init__(self):
-        super().__init__()
+# --------------------------------------------------------------------------
+# Main page and settings menu
+# --------------------------------------------------------------------------
+class MainPage(ttk.Frame):
+    def __init__(self, parent, app: "App"):
+        look, px = app.look, app.look.px
+        super().__init__(parent, style="page.TFrame", padding=(px(24), px(12), px(24), px(20)))
+
+        header = ttk.Frame(self, style="page.TFrame")
+        header.pack(fill="x", pady=(0, px(12)))
+        ttk.Label(header, text="  Drakensang Online", image=look.logo, compound="left",
+                  style="Title.TLabel").pack(side="left")
+        self.gear_button = ttk.Button(header, style="Gear.TButton",
+                                      command=lambda: app.menu.toggle())
+        look.set_icon(self.gear_button, "settings", size=18)
+        self.gear_button.pack(side="right")
+
+        # Launcher path
+        self.launcher_card = Card(self, look, "launcher")
+        self.launcher_card.pack(fill="x", pady=(0, px(8)))
+        self.browse_button = ttk.Button(self.launcher_card.body, style="Plain.TButton",
+                                        compound="left", command=app.browse)
+        look.set_icon(self.browse_button, "folder")
+        self.browse_button.pack(side="right", padx=(px(8), 0))
+        self.path_entry = ttk.Entry(self.launcher_card.body, style="Field.TEntry",
+                                    font=look.font())
+        self.path_entry.pack(side="left", fill="x", expand=True)
+        for event in ("<FocusOut>", "<Return>"):
+            self.path_entry.bind(event, lambda _event: app.save_path(), add="+")
+
+        # Profiles
+        self.profile_card = Card(self, look, "profile")
+        self.profile_card.pack(fill="x", pady=(0, px(12)))
+        self.delete_button = ttk.Button(self.profile_card.body, style="Danger.TButton",
+                                        compound="left", command=app.ask_delete)
+        look.set_icon(self.delete_button, "delete", "#ffffff")
+        self.delete_button.pack(side="right", padx=(px(8), 0))
+        self.add_button = ttk.Button(self.profile_card.body, style="Plain.TButton",
+                                     compound="left", command=lambda: AddProfileDialog(app))
+        look.set_icon(self.add_button, "add")
+        self.add_button.pack(side="right", padx=(px(8), 0))
+        self.profile_box = ttk.Combobox(self.profile_card.body, style="Field.TCombobox",
+                                        state="readonly", font=look.font(), width=8)
+        self.profile_box.pack(side="left", fill="x", expand=True)
+
+        self.launch_button = ttk.Button(self, style="Launch.TButton", compound="left",
+                                        command=app.launch)
+        look.set_icon(self.launch_button, "play", "#ffffff")
+        self.launch_button.pack(fill="x", pady=(0, px(12)))
+
+        # Status bar
+        status = ttk.Frame(self, style="Box.TFrame", padding=(px(14), px(8)))
+        status.pack(fill="both", expand=True)
+        self.status_icon = ttk.Label(status, style="card.TLabel")
+        self.status_icon.pack(side="left", padx=(px(2), px(12)))
+        self.status_label = ttk.Label(status, style="Muted.TLabel", wraplength=px(460))
+        self.status_label.pack(side="left", fill="x", expand=True)
+
+    def refresh_texts(self, tr) -> None:
+        self.launcher_card.title.configure(text=tr("launcher"))
+        self.launcher_card.note.configure(text=tr("launcher_hint"))
+        self.profile_card.title.configure(text=tr("profile"))
+        self.profile_card.note.configure(text=tr("profile_note"))
+        # ttk has no gap between icon and text, hence the leading spaces.
+        for button, key in ((self.browse_button, "browse"), (self.add_button, "add"),
+                            (self.delete_button, "delete"), (self.launch_button, "launch")):
+            button.configure(text="  " + tr(key))
+
+
+class SettingsMenu(ttk.Frame):
+    """Drop-down under the gear button, with one section per entry of SETTINGS."""
+
+    def __init__(self, app: "App", button: ttk.Button):
+        px = app.look.px
+        super().__init__(app, style="Menu.TFrame", padding=(px(18), px(14), px(18), px(4)))
+        self.button = button
+        self.title = ttk.Label(self, style="Menu.TLabel")
+        self.title.pack(anchor="w", pady=(0, px(12)))
+        self.rows = []
+        for setting in SETTINGS:
+            card = Card(self, app.look, setting.icon, boxed=False)
+            card.pack(fill="x", pady=(0, px(16)))
+            variable = ttk.StringVar(self, app.config_data[setting.key])
+            buttons = {}
+            for value in setting.options:
+                button = ttk.Radiobutton(
+                    card.body, style="Choice.TRadiobutton", compound="left",
+                    variable=variable, value=value,
+                    command=lambda s=setting, v=variable: app.change_setting(s, v.get()))
+                if value in setting.option_icons:
+                    app.look.set_icon(button, setting.option_icons[value])
+                button.pack(side="left", padx=(0, px(8)))
+                buttons[value] = button
+            self.rows.append((setting, card, variable, buttons))
+        app.bind("<Escape>", lambda _event: self.place_forget(), add="+")
+        app.bind("<Button-1>", self._close_if_outside, add="+")
+
+    def toggle(self) -> None:
+        self.winfo_toplevel().focus_set()  # no focus outline left on the gear after a click
+        if self.winfo_ismapped():
+            self.place_forget()
+        else:
+            # Right below the gear, aligned with its right edge
+            self.place(in_=self.button, relx=1, rely=1, y=4, anchor="ne")
+            self.lift()
+
+    def _close_if_outside(self, event) -> None:
+        if event.widget is not self.button and not str(event.widget).startswith(str(self)):
+            self.place_forget()
+
+    def refresh_texts(self, tr) -> None:
+        self.title.configure(text=tr("settings"))
+        for setting, card, _variable, buttons in self.rows:
+            card.title.configure(text=tr(setting.title))
+            card.note.configure(text=tr(setting.note))
+            for value, label in setting.options.items():
+                buttons[value].configure(text="  " + (tr(label) if label in TEXTS["EN"] else label))
+
+
+# --------------------------------------------------------------------------
+# Main window
+# --------------------------------------------------------------------------
+class App(ttk.App):
+    def __init__(self, show_event=None):
         self.config_data = load_config()
-        self.events = queue.Queue()     # messages from the worker thread
+        super().__init__(title=APP_TITLE, theme=f"dso-{self.config_data['theme']}",
+                         resizable=(False, False), iconphoto=None)
+        self.withdraw()  # stay hidden until everything is styled
+        self.show_event = show_event    # set when the user starts the app again
+        self.tray = None                # tray icon, only while the window is hidden
+        self.events = queue.Queue()     # functions other threads want the GUI to run
         self.status = ("ready", {}, False)  # kept as a key so it can be re-translated
         self.busy = False
 
-        self.title(APP_TITLE)
-        self.geometry("440x380")
-        self.resizable(False, False)
+        self.look = Look(self)
+        self.window_icons = [ImageTk.PhotoImage(
+            app_icon().resize((size, size), Image.Resampling.LANCZOS)) for size in (32, 16)]
+        self.iconphoto(True, *self.window_icons)
+        self.option_add("*TCombobox*Listbox.font", self.look.font())
+        self.look.apply(self.config_data["theme"])
         self._build_ui()
         self._refresh_texts()
         self._refresh_profiles()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.geometry(f"{self.look.px(590)}x{self.look.px(450)}")
+        self.deiconify()
         self.after(100, self._poll_events)
 
     # ---- layout and translations -----------------------------------------
@@ -473,67 +1044,24 @@ class App(ctk.CTk):
         return TEXTS[self.config_data["language"]][key].format(**params)
 
     def _build_ui(self) -> None:
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=20, pady=(16, 10))
-        ctk.CTkLabel(header, text="Drakensang Online",
-                     font=ctk.CTkFont(size=18, weight="bold")).pack(side="left")
-        self.language_switch = ctk.CTkSegmentedButton(
-            header, values=list(LANGUAGES), command=self._change_language)
-        self.language_switch.set(self.config_data["language"])
-        self.language_switch.pack(side="right")
-
-        # Launcher path
-        self.launcher_label = ctk.CTkLabel(self, anchor="w", text_color=MUTED)
-        self.launcher_label.pack(fill="x", padx=20)
-        path_row = ctk.CTkFrame(self, fg_color="transparent")
-        path_row.pack(fill="x", padx=20, pady=(0, 8))
-        self.browse_button = ctk.CTkButton(path_row, width=90, command=self._browse, **GRAY)
-        self.browse_button.pack(side="right", padx=(8, 0))
-        self.path_entry = ctk.CTkEntry(path_row)
-        # Inserting an empty string would hide the placeholder text.
-        if self.config_data["launcher_path"]:
-            self.path_entry.insert(0, self.config_data["launcher_path"])
-        self.path_entry.pack(side="left", fill="x", expand=True)
-        for event in ("<FocusOut>", "<Return>"):
-            self.path_entry.bind(event, lambda _event: self._save_path())
-
-        # Profiles
-        self.profile_label = ctk.CTkLabel(self, anchor="w", text_color=MUTED)
-        self.profile_label.pack(fill="x", padx=20)
-        self.profile_box = ctk.CTkComboBox(self, state="readonly")
-        self.profile_box.pack(fill="x", padx=20)
-        profile_row = ctk.CTkFrame(self, fg_color="transparent")
-        profile_row.pack(fill="x", padx=20, pady=(8, 16))
-        profile_row.grid_columnconfigure((0, 1), weight=1, uniform="buttons")
-        self.add_button = ctk.CTkButton(
-            profile_row, command=lambda: AddProfileDialog(self), **GRAY)
-        self.add_button.grid(row=0, column=0, sticky="ew", padx=(0, 5))
-        self.delete_button = ctk.CTkButton(profile_row, command=self._ask_delete, **RED)
-        self.delete_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
-
-        self.launch_button = ctk.CTkButton(
-            self, height=44, font=ctk.CTkFont(size=15, weight="bold"), command=self._launch)
-        self.launch_button.pack(fill="x", padx=20)
-
-        self.status_label = ctk.CTkLabel(self, wraplength=400, font=ctk.CTkFont(size=12))
-        self.status_label.pack(side="bottom", fill="x", padx=20, pady=(4, 10))
+        self.page = MainPage(self, self)
+        self.page.pack(fill="both", expand=True)
+        self.menu = SettingsMenu(self, self.page.gear_button)
 
     def _refresh_texts(self) -> None:
-        self.launcher_label.configure(text=self.tr("launcher"))
-        self.path_entry.configure(placeholder_text=self.tr("launcher_hint"))
-        self.browse_button.configure(text=self.tr("browse"))
-        self.profile_label.configure(text=self.tr("profile"))
-        self.add_button.configure(text=self.tr("add"))
-        self.delete_button.configure(text=self.tr("delete"))
-        self.launch_button.configure(text=self.tr("launch"))
+        self.page.refresh_texts(self.tr)
+        self.menu.refresh_texts(self.tr)
         if not self.config_data["profiles"]:
-            self.profile_box.set(self.tr("no_profiles"))
+            self.page.profile_box.set(self.tr("no_profiles"))
         self._render_status()
 
-    def _change_language(self, language: str) -> None:
-        self.config_data["language"] = language
-        self._refresh_texts()
+    def change_setting(self, setting: Setting, value: str) -> None:
+        self.config_data[setting.key] = value
+        getattr(self, setting.on_change)()
         self._save()
+
+    def _change_theme(self) -> None:
+        self.look.apply(self.config_data["theme"])
 
     def set_status(self, key: str, error: bool = False, **params) -> None:
         self.status = (key, params, error)
@@ -541,8 +1069,10 @@ class App(ctk.CTk):
 
     def _render_status(self) -> None:
         key, params, error = self.status
-        self.status_label.configure(text=self.tr(key, **params),
-                                    text_color=ERROR_COLOR if error else MUTED)
+        self.page.status_label.configure(text=self.tr(key, **params),
+                                         style="Error.TLabel" if error else "Muted.TLabel")
+        self.look.set_icon(self.page.status_icon, "error" if error else "info",
+                           "error" if error else "muted")
 
     def _save(self) -> bool:
         try:
@@ -553,33 +1083,33 @@ class App(ctk.CTk):
             return False
 
     # ---- launcher path ---------------------------------------------------
-    def _save_path(self) -> None:
-        path = self.path_entry.get().strip().strip('"')  # "Copy as path" adds quotes
+    def save_path(self) -> None:
+        path = self.page.path_entry.get().strip().strip('"')  # "Copy as path" adds quotes
         if path != self.config_data["launcher_path"]:
             self.config_data["launcher_path"] = path
             if self._save():
                 self.set_status("path_saved")
 
-    def _browse(self) -> None:
+    def browse(self) -> None:
         current = os.path.dirname(self.config_data["launcher_path"])
         path = filedialog.askopenfilename(
             parent=self, title=self.tr("select_exe"),
             initialdir=current if os.path.isdir(current) else None,
             filetypes=[(self.tr("executables"), "*.exe"), (self.tr("all_files"), "*.*")])
         if path:
-            self.path_entry.delete(0, "end")
-            self.path_entry.insert(0, os.path.normpath(path))
-            self._save_path()
+            self.page.path_entry.delete(0, "end")
+            self.page.path_entry.insert(0, os.path.normpath(path))
+            self.save_path()
 
     # ---- profiles --------------------------------------------------------
     def _selected_profile(self):
-        name = self.profile_box.get()
+        name = self.page.profile_box.get()
         return next((p for p in self.config_data["profiles"] if p["label"] == name), None)
 
     def _refresh_profiles(self, select: str = "") -> None:
         labels = [p["label"] for p in self.config_data["profiles"]]
-        self.profile_box.configure(values=labels)
-        self.profile_box.set(select or (labels[0] if labels else self.tr("no_profiles")))
+        self.page.profile_box.configure(values=labels)
+        self.page.profile_box.set(select or (labels[0] if labels else self.tr("no_profiles")))
 
     def add_profile(self, label: str, username: str, password: str) -> str:
         """Save a profile. Returns an error message, or "" on success."""
@@ -590,7 +1120,7 @@ class App(ctk.CTk):
         if any(p["label"].casefold() == label.casefold() for p in profiles):
             return self.tr("err_duplicate")
         try:
-            keyring.set_password(credential_name(label), username, password)
+            vault().set_password(credential_name(label), username, password)
         except Exception as error:  # the backend raises pywin32-specific errors
             return self.tr("err_keyring", detail=error)
         profiles.append({"label": label, "username": username})
@@ -599,7 +1129,7 @@ class App(ctk.CTk):
             self.set_status("profile_saved", name=label)
         return ""
 
-    def _ask_delete(self) -> None:
+    def ask_delete(self) -> None:
         profile = self._selected_profile()
         if profile:
             ConfirmDeleteDialog(self, profile["label"])
@@ -609,9 +1139,9 @@ class App(ctk.CTk):
     def delete_profile(self, label: str) -> None:
         profile = next(p for p in self.config_data["profiles"] if p["label"] == label)
         try:
-            keyring.delete_password(credential_name(label), profile["username"])
-        except PasswordDeleteError:
-            pass  # already removed by hand from Credential Manager
+            # The password may have been removed by hand from Credential Manager.
+            if vault().get_password(credential_name(label), profile["username"]) is not None:
+                vault().delete_password(credential_name(label), profile["username"])
         except Exception as error:
             self.set_status("err_keyring", error=True, detail=error)
             return
@@ -624,15 +1154,16 @@ class App(ctk.CTk):
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         state = "disabled" if busy else "normal"
-        for widget in (self.browse_button, self.path_entry, self.add_button,
-                       self.delete_button, self.launch_button):
+        page = self.page
+        for widget in (page.browse_button, page.path_entry, page.add_button,
+                       page.delete_button, page.launch_button):
             widget.configure(state=state)
-        self.profile_box.configure(state="disabled" if busy else "readonly")
+        page.profile_box.configure(state="disabled" if busy else "readonly")
 
-    def _launch(self) -> None:
+    def launch(self) -> None:
         if self.busy:
             return
-        self._save_path()
+        self.save_path()
         exe = self.config_data["launcher_path"]
         if not (os.path.isfile(exe) and exe.lower().endswith(".exe")):
             self.set_status("err_path", error=True)
@@ -642,7 +1173,7 @@ class App(ctk.CTk):
             self.set_status("err_no_profile", error=True)
             return
         try:
-            password = keyring.get_password(credential_name(profile["label"]), profile["username"])
+            password = vault().get_password(credential_name(profile["label"]), profile["username"])
         except Exception as error:
             self.set_status("err_keyring", error=True, detail=error)
             return
@@ -651,36 +1182,96 @@ class App(ctk.CTk):
             return
         self._set_busy(True)
         threading.Thread(target=self._worker, daemon=True,
-                         args=(os.path.abspath(exe), profile["username"], password)).start()
+                         args=(os.path.abspath(exe), profile, password)).start()
 
-    def _worker(self, exe: str, username: str, password: str) -> None:
+    def _worker(self, exe: str, profile: dict, password: str) -> None:
         """Worker thread: talks to the GUI only through the queue."""
         def report(key, **params):
-            self.events.put((key, False, params))
+            self.events.put(lambda: self.set_status(key, **params))
+
+        def fail(key, **params):
+            self.events.put(lambda: self._login_failed(key, **params))
 
         try:
-            run_login(exe, username, password, report)
+            run_login(exe, profile["username"], password, report)
         except LoginError as error:
-            self.events.put((str(error), True, {}))
+            fail(str(error))
         except Exception as error:
-            self.events.put(("err_generic", True, {"detail": error}))
+            fail("err_generic", detail=error)
         else:
-            os._exit(0)  # credentials submitted: close the wrapper at once
+            self.events.put(lambda: self._login_submitted(profile["label"]))
+
+    def _login_failed(self, key: str, **params) -> None:
+        self._set_busy(False)
+        self.set_status(key, error=True, **params)
+
+    def _login_submitted(self, name: str) -> None:
+        self._set_busy(False)
+        self.set_status("submitted", name=name)
+        self._hide_to_tray(self.tr("tray_note", name=name))
+
+    # ---- system tray -----------------------------------------------------
+    def _hide_to_tray(self, note: str) -> None:
+        import pystray  # only needed here, so the app starts faster
+
+        # pystray runs its callbacks in its own thread, so they go through the queue.
+        self.tray = pystray.Icon("DSOAccountManager", app_icon(), APP_TITLE, pystray.Menu(
+            pystray.MenuItem(self.tr("tray_show"), lambda: self.events.put(self._show_window),
+                             default=True),  # also runs when the icon is clicked
+            pystray.MenuItem(self.tr("tray_exit"), lambda: self.events.put(self._on_close))))
+
+        def show_icon(icon):
+            icon.visible = True
+            icon.notify(note, APP_TITLE)
+
+        self.tray.run_detached(show_icon)
+        self.menu.place_forget()
+        self.withdraw()
+
+    def _remove_tray(self) -> None:
+        if self.tray:
+            self.tray.stop()
+            self.tray = None
+
+    def _show_window(self) -> None:
+        self._remove_tray()
+        self.deiconify()
+        self.lift()
+        self.focus_force()
 
     def _poll_events(self) -> None:
-        while not self.events.empty():
-            key, failed, params = self.events.get_nowait()
-            self.set_status(key, error=failed, **params)
-            if failed:
-                self._set_busy(False)
-        self.after(100, self._poll_events)
+        # Checking less often while idle keeps the CPU usage near zero.
+        self.after(100 if self.busy else 250, self._poll_events)  # first, so an error below cannot stop it
+        if self.show_event and kernel32.WaitForSingleObject(self.show_event, 0) == 0:
+            self._show_window()
+        if not self.events.empty():
+            self.events.get_nowait()()
 
     def _on_close(self) -> None:
-        self._save_path()
+        self.save_path()
+        self._remove_tray()
         self.destroy()
 
 
+# --------------------------------------------------------------------------
+# Single instance: starting the app while it is in the tray reopens it.
+# Two copies would overwrite each other's dso_config.json.
+# --------------------------------------------------------------------------
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateEventW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+kernel32.CreateEventW.restype = wintypes.HANDLE
+kernel32.SetEvent.argtypes = (wintypes.HANDLE,)
+kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+
+
+def main() -> None:
+    show_event = kernel32.CreateEventW(None, False, False, INSTANCE_NAME)
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        user32.AllowSetForegroundWindow(wintypes.DWORD(-1))
+        kernel32.SetEvent(show_event)
+        return
+    App(show_event).mainloop()
+
+
 if __name__ == "__main__":
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
-    App().mainloop()
+    main()
